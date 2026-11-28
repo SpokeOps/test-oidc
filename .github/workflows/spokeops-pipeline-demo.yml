@@ -67,7 +67,7 @@ jobs:
           p=$(cut -d. -f2 <<<"$tok" | tr '_-' '/+'); while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
           echo "Token claims SpokeOps checks (never the token itself):"
           base64 -d <<<"$p" 2>/dev/null | jq -c --arg tid "$AZURE_TENANT_ID" --arg cid "$AZURE_CLIENT_ID" --arg aud "$SPOKEOPS_AUDIENCE" \
-            '{ver, audience_ok: (.aud == $aud or ("api://" + .aud) == $aud), app_only: (.idtyp == "app" and (has("scp") | not)), tenant_ok: (.tid == $tid), app_ok: (.azp == $cid), issuer_ok: (.iss == ("https://login.microsoftonline.com/" + .tid + "/v2.0")), signed_in_with: (if .azpacr == "2" then "federated credential" elif .azpacr == "1" then "secret" else .azpacr end), app_roles: ((.roles // []) | length)}'
+            '{ver, audience_ok: (.aud == $aud or ("api://" + .aud) == $aud), app_only: (.idtyp == "app" or ((.scp // "") == "")), tenant_ok: (.tid == $tid), app_ok: (.azp == $cid), issuer_ok: (.iss == ("https://login.microsoftonline.com/" + .tid + "/v2.0")), signed_in_with: (if .azpacr == "2" then "federated credential" elif .azpacr == "1" then "secret" else .azpacr end), app_roles: ((.roles // []) | length)}'
 
       - name: Call SpokeOps as the pipeline
         shell: bash
