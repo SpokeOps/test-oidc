@@ -1,0 +1,182 @@
+name: SpokeOps pipeline demo
+
+# Calls SpokeOps as the registered pipeline "spodemo (GitHub Actions)" (Plan only access) and prints what SpokeOps answered.
+# It signs in to Azure as spodemo's managed identity with GitHub's OIDC token (no stored secret), gets a token for the
+# SpokeOps API, and proves which repository and branch it runs from with a second GitHub OIDC token (the attestation).
+# It reads (who am I, spokes, instances, spodemo, spodemo's instance file) and plans spodemo's own file unchanged, a plan
+# that changes nothing. It never approves or deploys anything: Plan only access can't.
+# Every call shows on the SpokeOps Pipelines tab, under the pipeline's Recent calls.
+
+on:
+  workflow_dispatch:
+    inputs:
+      registration_id:
+        description: "Registration ID (Pipelines tab, the pipeline, Set up). Blank uses the SPOKEOPS_IDENTITY variable."
+        required: false
+        default: ""
+      plan:
+        description: "Also plan spodemo's instance file (changes nothing)"
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: spokeops-pipeline-demo
+  cancel-in-progress: false
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      SPOKEOPS_API: ${{ vars.SPOKEOPS_API }}
+      SPOKEOPS_AUDIENCE: ${{ vars.SPOKEOPS_AUDIENCE }}
+      SPOKEOPS_WORKSPACE: ${{ vars.SPOKEOPS_WORKSPACE }}
+      SPOKEOPS_IDENTITY: ${{ inputs.registration_id || vars.SPOKEOPS_IDENTITY }}
+      DO_PLAN: ${{ inputs.plan }}
+    steps:
+      - name: Sign in to Azure as spodemo's identity (no secret)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Get a token for the SpokeOps API
+        shell: bash
+        run: |
+          set -uo pipefail
+          api_app="${SPOKEOPS_AUDIENCE#api://}"
+          if ! tok=$(az account get-access-token --tenant "$AZURE_TENANT_ID" --scope "${SPOKEOPS_AUDIENCE}/.default" --query accessToken -o tsv 2>/tmp/az.err); then
+            code=$(grep -o 'AADSTS[0-9]*' /tmp/az.err | head -1)
+            echo "Token request refused: ${code:-no AADSTS code}"
+            sed -E 's/(Trace|Correlation) ID: [0-9a-f-]+/\1 ID: (cut)/g' /tmp/az.err | grep -m 3 -E 'AADSTS|ERROR' | cut -c1-400
+            if [ "$code" = "AADSTS500011" ]; then
+              echo "This tenant has no service principal for the SpokeOps API yet. Once per tenant, someone with an Entra role"
+              echo "such as Application Administrator runs: az ad sp create --id ${api_app}"
+              echo "(the first command on the pipeline's Set up tab), then runs this workflow again."
+            fi
+            exit 1
+          fi
+          echo "::add-mask::$tok"
+          p=$(cut -d. -f2 <<<"$tok" | tr '_-' '/+'); while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+          echo "Token claims SpokeOps checks (never the token itself):"
+          base64 -d <<<"$p" 2>/dev/null | jq -c --arg tid "$AZURE_TENANT_ID" --arg cid "$AZURE_CLIENT_ID" --arg aud "$SPOKEOPS_AUDIENCE" \
+            '{ver, audience_ok: (.aud == $aud or ("api://" + .aud) == $aud), app_only: (.idtyp == "app" and (has("scp") | not)), tenant_ok: (.tid == $tid), app_ok: (.azp == $cid), issuer_ok: (.iss == ("https://login.microsoftonline.com/" + .tid + "/v2.0")), signed_in_with: (if .azpacr == "2" then "federated credential" elif .azpacr == "1" then "secret" else .azpacr end), app_roles: ((.roles // []) | length)}'
+
+      - name: Call SpokeOps as the pipeline
+        shell: bash
+        run: |
+          set -uo pipefail
+          umask 077
+          work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+          tok=$(az account get-access-token --tenant "$AZURE_TENANT_ID" --scope "${SPOKEOPS_AUDIENCE}/.default" --query accessToken -o tsv)
+          echo "::add-mask::$tok"
+          att_aud="${SPOKEOPS_AUDIENCE}/pipeline-attestation"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          ident=""
+          if [[ "$SPOKEOPS_IDENTITY" =~ ^[0-9a-fA-F-]{36}$ ]]; then ident="$SPOKEOPS_IDENTITY"; else echo "No Registration ID given yet: calling without X-SpokeOps-Identity."; fi
+          attest() {
+            curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$(jq -rn --arg a "$att_aud" '$a|@uri')" | jq -r '.value // empty'
+          }
+          a0=$(attest); echo "::add-mask::$a0"
+          p=$(cut -d. -f2 <<<"$a0" | tr '_-' '/+'); while [ $(( ${#p} % 4 )) -ne 0 ]; do p="$p="; done
+          echo "GitHub attestation (what SpokeOps checks against the trusted repository):"
+          base64 -d <<<"$p" 2>/dev/null | jq -c '{aud, repository, repository_id, repository_owner_id, ref, event_name}'
+          rows=""; failed=0
+          call() {  # call NAME METHOD PATH [BODYFILE]
+            local name="$1" method="$2" path="$3" body="${4:-}" att code
+            att=$(attest); echo "::add-mask::$att"
+            {
+              echo "Authorization: Bearer $tok"
+              echo "X-SpokeOps-Pipeline-Attestation: $att"
+              [ -n "$ident" ] && echo "X-SpokeOps-Identity: $ident"
+              echo "X-SpokeOps-Pipeline-Provider: github"
+              echo "X-SpokeOps-Pipeline-Repo: $GITHUB_REPOSITORY"
+              echo "X-SpokeOps-Pipeline-Ref: $GITHUB_REF"
+              echo "X-SpokeOps-Pipeline-Sha: $GITHUB_SHA"
+              echo "X-SpokeOps-Pipeline-Run-Url: $run_url"
+              echo "User-Agent: spokeops-pipeline-demo/1"
+              if [ -n "$body" ]; then echo "Content-Type: application/json"; echo "Idempotency-Key: pdemo-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; fi
+            } > "$work/h"
+            if [ -n "$body" ]; then
+              code=$(curl -sS -o "$work/r" -w '%{http_code}' -X "$method" -H @"$work/h" --data-binary @"$body" "${SPOKEOPS_API}${path}")
+            else
+              code=$(curl -sS -o "$work/r" -w '%{http_code}' -X "$method" -H @"$work/h" "${SPOKEOPS_API}${path}")
+            fi
+            rm -f "$work/h"
+            [ -z "${QUIET:-}" ] && echo "${method} ${name} -> ${code}"
+            case "$code" in 2*) ;; *) failed=1; jq -c '{code: (.code? // .detail.code?), message: (.message? // .detail.message?)}' "$work/r" 2>/dev/null || head -c 300 "$work/r"; echo;; esac
+            [ -z "${QUIET:-}" ] && rows="${rows}| ${method} ${name} | ${code} |"$'\n'
+            CODE="$code"
+          }
+          ws="/api/v1/workspaces/${SPOKEOPS_WORKSPACE}"
+
+          echo "::group::Who am I"
+          call "whoami" GET "/api/v1/whoami"
+          [ "$CODE" = 200 ] && jq -c '{principalKind, displayName, access, environments, appRolePresent}' "$work/r"
+          echo "::endgroup::"
+          if [ "$CODE" != 200 ]; then
+            echo "SpokeOps did not accept this pipeline yet."
+            if [ -z "$ident" ]; then
+              echo "An Owner adds it on the Pipelines tab with Add a pipeline (Application (client) ID ${AZURE_CLIENT_ID}, Directory (tenant) ID ${AZURE_TENANT_ID}),"
+              echo "then runs this workflow again with the pipeline's Registration ID (or saves it as the SPOKEOPS_IDENTITY variable)."
+            fi
+            exit 1
+          fi
+
+          echo "::group::Read: spokes, instances, spodemo"
+          call "spokes" GET "${ws}/spokes"
+          [ "$CODE" = 200 ] && jq -c '{spokes: ((.spokes // .items // .data // []) | length)}' "$work/r"
+          call "instances" GET "${ws}/instances?limit=200"
+          [ "$CODE" = 200 ] && jq -c '{instances: ((.instances // .items // .data // []) | length)}' "$work/r"
+          call "instances?name=spodemo" GET "${ws}/instances?name=spodemo"
+          iid=""
+          [ "$CODE" = 200 ] && iid=$(jq -r '((.instances // .items // .data // [])[0] | (.instanceId // .id)) // empty' "$work/r")
+          if [ -n "$iid" ]; then
+            call "spodemo" GET "${ws}/instances/${iid}"
+            [ "$CODE" = 200 ] && jq -c '{instanceName, state, environment, bundleVersion}' "$work/r"
+          fi
+          echo "::endgroup::"
+
+          if [ "$DO_PLAN" = "true" ] && [ -n "$iid" ]; then
+            echo "::group::Plan spodemo's own instance file (changes nothing)"
+            call "spodemo instance file" GET "${ws}/stacks/export?instanceId=${iid}"
+            if [ "$CODE" = 200 ]; then
+              cp "$work/r" "$work/spodemo.yaml"
+              echo "{\"lines\": $(wc -l < "$work/spodemo.yaml"), \"kind\": \"$(grep -m1 '^kind:' "$work/spodemo.yaml" | cut -d' ' -f2)\"}"
+              jq -n --rawfile c "$work/spodemo.yaml" '{file: {path: "spokeops/spodemo.instance.yaml", content: $c}}' > "$work/plan.json"
+              call "stack-plans" POST "${ws}/stack-plans" "$work/plan.json"
+              if [ "${CODE:0:1}" = 2 ]; then
+                pid=$(jq -r '.id // empty' "$work/r")
+                n=0; QUIET=1
+                for i in $(seq 1 18); do
+                  sleep 10; n=$i
+                  call "stack-plans/{id}" GET "${ws}/stack-plans/${pid}"
+                  st=$(jq -r '.status // empty' "$work/r")
+                  case "$st" in queued|planning) ;; *) break;; esac
+                done
+                QUIET=""
+                echo "GET stack-plans/{id} -> ${CODE} (${n} polls)"
+                rows="${rows}| GET stack-plans/{id} (${n} polls) | ${CODE} |"$'\n'
+                echo "Plan ${pid}:"
+                jq -c '{status, counts, applyNeeds, items: [(.items // [])[] | {instanceName, kind, planned}], error}' "$work/r"
+              fi
+            fi
+            echo "::endgroup::"
+          fi
+
+          {
+            echo "### SpokeOps calls as \"spodemo (GitHub Actions)\""
+            echo "| Call | HTTP |"; echo "|---|---|"
+            printf '%s' "$rows"
+            echo
+            echo "See them on the SpokeOps Pipelines tab: open the pipeline, then Recent calls."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $failed
