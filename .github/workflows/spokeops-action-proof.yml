@@ -1,0 +1,63 @@
+name: SpokeOps Action proof
+
+# Runs the published SpokeOps Action (spokeops/spokeops-action@v1) as the registered pipeline spodemo, which has
+# Plan only access. It exports spodemo's instance file, plans that file unchanged (a plan that changes nothing), and
+# checks the CLI the Action downloaded against the server's /v1 contract. It never approves or deploys anything:
+# Plan only access can't. Every call shows on the SpokeOps Pipelines tab, under the pipeline's Recent calls.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: spokeops-action-proof
+  cancel-in-progress: false
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SPOKEOPS_WORKSPACE: ${{ vars.SPOKEOPS_WORKSPACE }}
+      SPOKEOPS_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      SPOKEOPS_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      SPOKEOPS_IDENTITY: ${{ vars.SPOKEOPS_IDENTITY }}
+    steps:
+      - name: Export spodemo's instance file through the Action
+        id: export
+        uses: spokeops/spokeops-action@v1
+        with:
+          command: stack-export
+          instance: 8c10f276b2fe150366cc198a91b2e1c8
+          file: spodemo-instance.yaml
+          api-base: ${{ vars.SPOKEOPS_API }}
+
+      - name: Show the exported file's first lines
+        run: head -20 spodemo-instance.yaml
+
+      - name: Plan that file unchanged through the Action
+        id: plan
+        uses: spokeops/spokeops-action@v1
+        with:
+          command: plan
+          file: spodemo-instance.yaml
+          api-base: ${{ vars.SPOKEOPS_API }}
+
+      - name: Check the downloaded CLI against the server's contract
+        env:
+          SPOKEOPS_API_BASE: ${{ vars.SPOKEOPS_API }}
+        run: |
+          "$RUNNER_TEMP/spokeops-cli/1.10.0/spokeops_1.10.0_linux_amd64" contract
+
+      - name: What the Action returned
+        env:
+          EXPORT_CODE: ${{ steps.export.outputs.exit-code }}
+          PLAN_CODE: ${{ steps.plan.outputs.exit-code }}
+          PLAN_ID: ${{ steps.plan.outputs.plan-id }}
+          CHANGES: ${{ steps.plan.outputs.changes }}
+          APPLY_NEEDS: ${{ steps.plan.outputs.apply-needs }}
+        run: |
+          echo "stack-export exit $EXPORT_CODE; plan exit $PLAN_CODE, plan $PLAN_ID, $CHANGES changes, an apply needs: $APPLY_NEEDS"
