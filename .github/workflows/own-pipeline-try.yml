@@ -1,7 +1,7 @@
 name: Own pipeline try
 
-# Plans infra/try, asks SpokeOps, and applies only what was approved. The folder holds terraform_data alone: nothing in Azure.
-# It signs in to SpokeOps with GitHub's OIDC token. No stored secret.
+# What SpokeOps' Set up draws for "Approve your own Terraform plan", with its placeholders filled in and one folder's paths.
+# The folder holds terraform_data alone: nothing in Azure. No stored secret.
 
 on:
   pull_request:
@@ -10,46 +10,38 @@ on:
   push:
     branches: [main]
     paths: ["infra/try/**"]
-  workflow_dispatch:
-    inputs:
-      timeout:
-        description: "Seconds to wait for an approval"
-        default: "600"
-
-permissions:
-  id-token: write
-  contents: read
-  pull-requests: write
-
-concurrency:
-  group: own-pipeline-try-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   terraform:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: infra/try
+    permissions: { id-token: write, contents: read, pull-requests: write }
+    env:
+      SPOKEOPS_CLIENT_ID: 8799d00b-1a86-479a-b34c-4af3ec633330
+      SPOKEOPS_TENANT_ID: ac18e8e8-a024-4f49-aae3-99a63fafa397
+      SPOKEOPS_IDENTITY: c69674a5-79c9-4891-b543-3e9b9ba5cecf
+      SPOKEOPS_SCOPE: api://1df7bfbd-b74a-45a8-bad9-d7690d0380a7/.default
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
-          terraform_version: "1.13.5"
           terraform_wrapper: false
-      - run: terraform -chdir=infra/try init -input=false
-      - run: terraform -chdir=infra/try plan -input=false -out=tfplan
+          terraform_version: "1.17.3"
+      # Your own sign-in to Azure goes here.
+      - run: terraform init -input=false
+      - run: terraform plan -input=false -out=tfplan
       - id: check
-        run: >-
-          python3 tools/spokeops.py terraform check --plan infra/try/tfplan --folder infra/try --environment dev
-          --timeout "$WAIT_SECONDS" --github-output
+        uses: spokeops/spokeops-action@1e450373547fda19facd6b55c971fc96f375546b # v1.20.0
+        with:
+          command: terraform-check
+          workspace: 2c985997-4e28-430b-883a-4c794bb9c743
+          plan-file: infra/try/tfplan
+          folder: infra/try
+          environment: dev
         env:
-          WAIT_SECONDS: ${{ inputs.timeout || '600' }}
           GITHUB_TOKEN: ${{ github.token }}
-          SPOKEOPS_AUTH: github-oidc
-          SPOKEOPS_API_BASE: ${{ vars.SPOKEOPS_API }}
-          SPOKEOPS_WORKSPACE: ${{ vars.OWN_TRY_WORKSPACE }}
-          SPOKEOPS_IDENTITY: ${{ vars.OWN_TRY_IDENTITY }}
-          SPOKEOPS_CLIENT_ID: ${{ vars.OWN_TRY_CLIENT }}
-          SPOKEOPS_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_CLIENT_ID: ${{ vars.OWN_TRY_CLIENT }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - if: steps.check.outputs.passed == 'true' && github.event_name != 'pull_request'
-        run: terraform -chdir=infra/try apply -input=false tfplan
+        run: terraform apply -input=false tfplan
