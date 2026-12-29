@@ -5,7 +5,7 @@ terraform {
 
 variable "size" {
   type    = string
-  default = "3"
+  default = "4"
 }
 
 resource "terraform_data" "orders" {
