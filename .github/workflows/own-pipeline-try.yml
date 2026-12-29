@@ -1,9 +1,12 @@
 name: Own pipeline try
 
 # Plans infra/try, asks SpokeOps, and applies only what was approved. The folder holds terraform_data alone: nothing in Azure.
-# It signs in to SpokeOps with GitHub's OIDC token as spodemo's managed identity. No stored secret.
+# It signs in to SpokeOps with GitHub's OIDC token. No stored secret.
 
 on:
+  pull_request:
+    branches: [main]
+    paths: ["infra/try/**"]
   push:
     branches: [main]
     paths: ["infra/try/**"]
@@ -16,10 +19,10 @@ on:
 permissions:
   id-token: write
   contents: read
-  pull-requests: read
+  pull-requests: write
 
 concurrency:
-  group: own-pipeline-try
+  group: own-pipeline-try-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -45,8 +48,8 @@ jobs:
           SPOKEOPS_API_BASE: ${{ vars.SPOKEOPS_API }}
           SPOKEOPS_WORKSPACE: ${{ vars.OWN_TRY_WORKSPACE }}
           SPOKEOPS_IDENTITY: ${{ vars.OWN_TRY_IDENTITY }}
-          SPOKEOPS_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SPOKEOPS_CLIENT_ID: ${{ vars.OWN_TRY_CLIENT }}
           SPOKEOPS_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-      - if: steps.check.outputs.passed == 'true'
+          ARM_CLIENT_ID: ${{ vars.OWN_TRY_CLIENT }}
+      - if: steps.check.outputs.passed == 'true' && github.event_name != 'pull_request'
         run: terraform -chdir=infra/try apply -input=false tfplan
