@@ -1,0 +1,52 @@
+name: Own pipeline try
+
+# Plans infra/try, asks SpokeOps, and applies only what was approved. The folder holds terraform_data alone: nothing in Azure.
+# It signs in to SpokeOps with GitHub's OIDC token as spodemo's managed identity. No stored secret.
+
+on:
+  push:
+    branches: [main]
+    paths: ["infra/try/**"]
+  workflow_dispatch:
+    inputs:
+      timeout:
+        description: "Seconds to wait for an approval"
+        default: "600"
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: own-pipeline-try
+  cancel-in-progress: false
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.13.5"
+          terraform_wrapper: false
+      - run: terraform -chdir=infra/try init -input=false
+      - run: terraform -chdir=infra/try plan -input=false -out=tfplan
+      - id: check
+        run: >-
+          python3 tools/spokeops.py terraform check --plan infra/try/tfplan --folder infra/try --environment dev
+          --timeout "$WAIT_SECONDS" --github-output
+        env:
+          WAIT_SECONDS: ${{ inputs.timeout || '600' }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SPOKEOPS_AUTH: github-oidc
+          SPOKEOPS_API_BASE: ${{ vars.SPOKEOPS_API }}
+          SPOKEOPS_WORKSPACE: ${{ vars.OWN_TRY_WORKSPACE }}
+          SPOKEOPS_IDENTITY: ${{ vars.OWN_TRY_IDENTITY }}
+          SPOKEOPS_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          SPOKEOPS_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      - if: steps.check.outputs.passed == 'true'
+        run: terraform -chdir=infra/try apply -input=false tfplan
